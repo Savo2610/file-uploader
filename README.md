@@ -21,6 +21,7 @@ npm run dev            # upload.veerka.mp   auf :8788
 npm run dev:download   # download.veerka.mp auf :8789
 
 npm test               # 102 Tests gegen beide
+npm run test:mcp       # MCP-Server und Einmal-Link
 npm run cleanup        # Testdateien wieder wegräumen
 npm run deploy         # von Hand veröffentlichen
 ```
@@ -48,8 +49,10 @@ node tools/cleanup-tests.mjs --remote
 | `src/index.js`       | die API, und welche Route unter welchem Host existiert |
 | `src/crypto.js`      | TOTP nach RFC 6238 und signierte Sitzungstoken         |
 | `src/push.js`        | Web Push: VAPID und die Verschlüsselung der Nutzlast    |
+| `src/mcp.js`         | MCP-Protokoll für Agenten, zustandslos über HTTP       |
 | `schema.sql`         | Tabellen für D1                                        |
 | `tools/test-api.mjs` | 102 Tests, vor allem gegen Umgehungsversuche           |
+| `tools/test-mcp.mjs` | Tests für `/mcp` und `/api/drop`                       |
 | `tools/cleanup-tests.mjs` | räumt nur die Testdateien weg, nichts sonst      |
 | `tools/make-icons.mjs` | zeichnet die Symbole in `public/icons/`              |
 | `tools/make-qr.mjs`  | QR-Encoder nach ISO 18004, schreibt `public/qr.svg`    |
@@ -257,6 +260,42 @@ allein erkennen lässt sich das nicht: `wrangler dev` setzt Host und
 ```
 DEV_HERKUNFT=http://localhost:8787
 ```
+
+## Einwerfen für Agenten (MCP)
+
+`https://upload.veerka.mp/mcp` ist ein MCP-Server (Streamable HTTP,
+zustandslos). Er kann nur einwerfen, mit genau den anonymen Limits:
+
+| Werkzeug             | Was es tut                                              |
+| -------------------- | ------------------------------------------------------- |
+| `send_note`          | Text oder Link, wie das Textfeld der Seite              |
+| `send_file`          | Datei bis 4 MB, Inhalt als Text oder Base64 im Aufruf   |
+| `create_upload_link` | Einmal-Link für eine Datei bis 50 MB, eine Stunde gültig |
+
+Den Link bedient der Agent selbst: `curl -T datei.pdf "<url>"`, also ein
+einziges PUT auf `/api/drop`. Der Worker reicht den Datenstrom direkt an R2
+durch; `Content-Length` muss deshalb mitkommen.
+
+Lesen, Auflisten und Löschen gibt es bewusst nicht, auch nicht mit Token. Was
+anonym hereinkommt, ist fremder Text. Bei einem Agenten, der mehr darf, wäre es
+eine Einladung zur Prompt Injection. `/mcp` und `/api/drop` existieren unter
+`download.veerka.mp` nicht.
+
+Einbinden, etwa in Claude Code:
+
+```bash
+claude mcp add --transport http rohrpost https://upload.veerka.mp/mcp
+```
+
+Lokal zeigt `request.url` auf die echte Adresse, siehe oben. Damit der
+Einmal-Link trotzdem auf den lokalen Server zeigt, steht in `.dev.vars`:
+
+```
+LINK_BASIS=http://localhost:8788
+```
+
+Gehostete Agenten (claude.ai, ChatGPT) kommen über wenige Adressen ihres
+Anbieters und teilen sich damit das Limit pro Absender.
 
 ## Limits
 

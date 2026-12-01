@@ -6,6 +6,7 @@
     "dev": "wrangler dev --port 8788",
     "dev:download": "wrangler dev --port 8789 --host download.veerka.mp",
     "test": "node tools/test-api.mjs",
+    "test:mcp": "node tools/test-mcp.mjs",
     "cleanup": "node tools/cleanup-tests.mjs",
     "qr": "node tools/make-qr.mjs",
     "deploy": "wrangler deploy"

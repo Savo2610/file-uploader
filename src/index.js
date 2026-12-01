@@ -2,6 +2,7 @@ import {
   randomToken, sha256Hex, verifyTotp, signSession, verifySession,
 } from './crypto.js';
 import { senden } from './push.js';
+import { handleMcp, ToolError } from './mcp.js';
 
 // ── Stellschrauben ──────────────────────────────────────────────────────────
 
@@ -58,6 +59,13 @@ const LIMITS = {
   // liegendem Speicher ab – was weg ist, kostet nichts mehr.
   fileRetentionDays: 14,
   noteRetentionDays: 90,
+
+  // Einwerfen für Agenten über /mcp. Der Inhalt einer Datei steckt dort als
+  // Text oder Base64 im JSON der Anfrage – mehr als ein paar MB bekommt ein
+  // Agent so ohnehin nicht sinnvoll durch. Für alles darüber gibt es einen
+  // Einmal-Link, auf den er die Datei selbst per PUT schickt.
+  mcpInlineMaxBytes: 4 * 1024 * 1024,
+  dropLinkTtlMs: 60 * 60 * 1000,
 };
 
 // Größe eines Teilstücks beim Hochladen. Jedes Teil geht als eigene Anfrage
@@ -266,16 +274,23 @@ async function handleNote(request, env) {
     return fail(413, `Der Text ist zu lang (max. ${LIMITS.maxNoteChars} Zeichen).`);
   }
 
-  const ip = clientIp(request);
+  const zuViel = await notizAblegen(env, text, clientIp(request), await isElevated(request, env));
+  if (zuViel) return fail(429, zuViel);
+  return json({ ok: true });
+}
+
+// Legt einen Text ab. Liefert die Fehlermeldung, wenn das Tageskontingent
+// erschöpft ist, sonst null. Länge und Leere prüft der Aufrufer.
+async function notizAblegen(env, text, ip, elevated) {
   const now = Date.now();
 
-  if (!(await isElevated(request, env))) {
+  if (!elevated) {
     const used = await env.DB
       .prepare('SELECT COUNT(*) AS n FROM notes WHERE created_at > ?')
       .bind(now - DAY_MS)
       .first();
     if ((used?.n ?? 0) >= LIMITS.anonMaxNotesPerDay) {
-      return fail(429, 'Heute wurden schon viele Texte geschickt. Morgen wieder.');
+      return 'Heute wurden schon viele Texte geschickt. Morgen wieder.';
     }
   }
 
@@ -283,8 +298,7 @@ async function handleNote(request, env) {
     .prepare('INSERT INTO notes (id, text, created_at, ip) VALUES (?, ?, ?, ?)')
     .bind(randomToken(9), text, now, ip)
     .run();
-
-  return json({ ok: true });
+  return null;
 }
 
 async function handleNotesList(request, env) {
@@ -388,6 +402,25 @@ function handleLogout(request) {
 
 // ── Route: Upload starten ───────────────────────────────────────────────────
 
+// Liefert die Fehlermeldung, wenn ohne Freischaltung heute nichts mehr geht –
+// sonst null. Gilt für die Seite und für Agenten gleichermaßen.
+async function anonKontingent(env, ip, now) {
+  const [total, perIp] = await env.DB.batch([
+    env.DB.prepare('SELECT COUNT(*) AS n FROM uploads WHERE elevated = 0 AND created_at > ?')
+      .bind(now - DAY_MS),
+    env.DB.prepare('SELECT COUNT(*) AS n FROM uploads WHERE elevated = 0 AND ip = ? AND created_at > ?')
+      .bind(ip, now - DAY_MS),
+  ]);
+
+  if ((total.results?.[0]?.n ?? 0) >= LIMITS.anonMaxFilesPerDay) {
+    return 'Das Tageskontingent ist aufgebraucht. Morgen wieder – oder mit 2FA-Code.';
+  }
+  if ((perIp.results?.[0]?.n ?? 0) >= LIMITS.anonMaxFilesPerDayPerIp) {
+    return 'Du hast heute schon viele Dateien geschickt. Morgen wieder – oder mit 2FA-Code.';
+  }
+  return null;
+}
+
 async function handleInit(request, env, ctx) {
   let body;
   try { body = await request.json(); } catch { return fail(400, 'Ungültige Anfrage.'); }
@@ -408,19 +441,8 @@ async function handleInit(request, env, ctx) {
   const now = Date.now();
 
   if (!elevated) {
-    const [total, perIp] = await env.DB.batch([
-      env.DB.prepare('SELECT COUNT(*) AS n FROM uploads WHERE elevated = 0 AND created_at > ?')
-        .bind(now - DAY_MS),
-      env.DB.prepare('SELECT COUNT(*) AS n FROM uploads WHERE elevated = 0 AND ip = ? AND created_at > ?')
-        .bind(ip, now - DAY_MS),
-    ]);
-
-    if ((total.results?.[0]?.n ?? 0) >= LIMITS.anonMaxFilesPerDay) {
-      return fail(429, 'Das Tageskontingent ist aufgebraucht. Morgen wieder – oder mit 2FA-Code.');
-    }
-    if ((perIp.results?.[0]?.n ?? 0) >= LIMITS.anonMaxFilesPerDayPerIp) {
-      return fail(429, 'Du hast heute schon viele Dateien geschickt. Morgen wieder – oder mit 2FA-Code.');
-    }
+    const zuViel = await anonKontingent(env, ip, now);
+    if (zuViel) return fail(429, zuViel);
   }
 
   const fileName = safeFileName(body?.fileName);
@@ -463,7 +485,7 @@ async function loadUpload(env, token) {
 
 async function handlePart(request, env, url) {
   const row = await loadUpload(env, url.searchParams.get('upload'));
-  if (!row) return fail(404, 'Unbekannter Upload.');
+  if (!row || !row.multipart_id) return fail(404, 'Unbekannter Upload.');
   if (row.completed_at) return fail(409, 'Dieser Upload ist bereits abgeschlossen.');
 
   const partNumber = Number(url.searchParams.get('part'));
@@ -506,7 +528,7 @@ async function handleComplete(request, env) {
   try { body = await request.json(); } catch { return fail(400, 'Ungültige Anfrage.'); }
 
   const row = await loadUpload(env, body?.upload);
-  if (!row) return fail(404, 'Unbekannter Upload.');
+  if (!row || !row.multipart_id) return fail(404, 'Unbekannter Upload.');
   if (row.completed_at) return fail(409, 'Dieser Upload ist bereits abgeschlossen.');
 
   const parts = Array.isArray(body?.parts) ? body.parts : [];
@@ -542,6 +564,251 @@ async function handleAbort(request, env) {
   try { await env.BUCKET.resumeMultipartUpload(row.r2_key, row.multipart_id).abort(); } catch { /* egal */ }
   await env.DB.prepare('DELETE FROM uploads WHERE token_hash = ?').bind(row.token_hash).run();
   return json({ ok: true });
+}
+
+// ── Einwerfen für Agenten ───────────────────────────────────────────────────
+//
+// Zwei Wege, beide nur hinein und beide mit den Limits ohne Freischaltung:
+//
+//   /mcp       – MCP-Server für Agenten. Werkzeuge zum Einwerfen von Text und
+//                kleinen Dateien sowie für einen Einmal-Link. Bewusst ohne
+//                Werkzeug zum Lesen, Auflisten oder Löschen: was hier jeder
+//                einwerfen kann, soll nie bei einem Agenten landen, der mehr
+//                darf. Ein mitgeschicktes Sitzungstoken wird ignoriert.
+//   /api/drop  – Ziel des Einmal-Links. Eine PUT-Anfrage, ein Upload, fertig –
+//                ohne das Zerlegen in Teilstücke, das die Seite braucht.
+//
+// Ein Upload über diese Wege hat in der Datenbank keine multipart_id (leer).
+// Daran erkennen /api/upload/part und /complete, dass er sie nichts angeht.
+
+// Wenige gängige Endungen reichen: angezeigt wird der Typ nirgends, und beim
+// Abholen geht ohnehin alles als application/octet-stream raus.
+const TYPEN = {
+  txt: 'text/plain', md: 'text/markdown', csv: 'text/csv', json: 'application/json',
+  html: 'text/html', xml: 'application/xml', pdf: 'application/pdf', zip: 'application/zip',
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+  heic: 'image/heic', svg: 'image/svg+xml', mp3: 'audio/mpeg', m4a: 'audio/mp4',
+  mp4: 'video/mp4', mov: 'video/quicktime',
+};
+
+function typVon(fileName, angegeben) {
+  if (angegeben) return safeContentType(angegeben);
+  const endung = /\.([a-z0-9]+)$/i.exec(fileName)?.[1]?.toLowerCase();
+  return TYPEN[endung] || 'application/octet-stream';
+}
+
+function groesse(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+// Legt den Datensatz für einen Upload ohne Teilstücke an.
+async function direktAnlegen(env, { fileName, contentType, ip, size, completed }) {
+  const token = randomToken();
+  const key = objectKey(fileName);
+  const now = Date.now();
+  await env.DB.prepare(`
+    INSERT INTO uploads
+      (token_hash, r2_key, file_name, content_type, size, received, part_size, multipart_id,
+       elevated, ip, created_at, completed_at)
+    VALUES (?, ?, ?, ?, ?, ?, 0, '', 0, ?, ?, ?)
+  `).bind(
+    await sha256Hex(token), key, fileName, contentType,
+    size, completed ? size : 0, ip, now, completed ? now : null,
+  ).run();
+  return { token, key };
+}
+
+function base64Bytes(raw) {
+  const rein = raw.replace(/^data:[^,]*;base64,/, '').replace(/\s+/g, '');
+  if (!/^[A-Za-z0-9+/_-]*={0,2}$/.test(rein)) throw new ToolError('content ist kein gültiges Base64.');
+  let bin;
+  try { bin = atob(rein.replace(/-/g, '+').replace(/_/g, '/')); }
+  catch { throw new ToolError('content ist kein gültiges Base64.'); }
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+function mcpServer(request, env) {
+  const ip = clientIp(request);
+  // Lokal steht in request.url die erste Route statt localhost, der Link
+  // zeigte also auf die echte Seite. LINK_BASIS gibt es nur in .dev.vars.
+  const herkunft = env.LINK_BASIS || new URL(request.url).origin;
+  const inlineMax = Math.min(LIMITS.mcpInlineMaxBytes, LIMITS.anonMaxFileBytes);
+  const nurHinein = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+
+  const name = raw => {
+    if (typeof raw !== 'string' || !raw.trim()) throw new ToolError('name fehlt.');
+    return safeFileName(raw);
+  };
+
+  return {
+    // Der Rumpf einer Anfrage wird komplett gelesen, bevor irgendetwas
+    // geprüft wird. Base64 bläht um ein Drittel auf, dazu etwas JSON.
+    maxBodyBytes: Math.ceil(inlineMax * 4 / 3) + 64 * 1024,
+    info: { name: 'rohrpost', title: 'Rohrpost', version: '1.0.0' },
+    instructions:
+      'Briefkasten zum Einwerfen von Dateien und Texten. Es gibt keinen Weg, etwas zu lesen, ' +
+      'aufzulisten oder zu löschen. Kleine Dateien gehen direkt mit send_file, größere per ' +
+      `create_upload_link. Limits für alle zusammen: ${groesse(LIMITS.anonMaxFileBytes)} pro Datei, ` +
+      `${LIMITS.anonMaxFilesPerDay} Dateien und ${LIMITS.anonMaxNotesPerDay} Texte in 24 Stunden. ` +
+      `Eingeworfenes wird nach ${LIMITS.fileRetentionDays} Tagen gelöscht.`,
+
+    tools: [
+      {
+        name: 'send_note',
+        title: 'Text einwerfen',
+        description: 'Schickt einen Text oder Link. Er ist auf der Abhol-Seite sofort lesbar.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            text: { type: 'string', maxLength: LIMITS.maxNoteChars, description: 'Text oder Link' },
+          },
+          required: ['text'],
+          additionalProperties: false,
+        },
+        annotations: nurHinein,
+        async run({ text }) {
+          const t = String(text ?? '').trim();
+          if (!t) throw new ToolError('text ist leer.');
+          if (t.length > LIMITS.maxNoteChars) {
+            throw new ToolError(`Der Text ist zu lang (max. ${LIMITS.maxNoteChars} Zeichen).`);
+          }
+          const zuViel = await notizAblegen(env, t, ip, false);
+          if (zuViel) throw new ToolError(zuViel);
+          return `Angekommen (${t.length} Zeichen).`;
+        },
+      },
+
+      {
+        name: 'send_file',
+        title: 'Kleine Datei einwerfen',
+        description:
+          `Schickt eine Datei bis ${groesse(inlineMax)} direkt mit. Textdateien mit encoding "text", ` +
+          'alles andere als Base64. Für größere Dateien create_upload_link verwenden.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            name: { type: 'string', description: 'Dateiname mit Endung, z. B. bericht.pdf' },
+            content: { type: 'string', description: 'Inhalt der Datei' },
+            encoding: { type: 'string', enum: ['text', 'base64'], default: 'text' },
+            content_type: { type: 'string', description: 'MIME-Typ; ohne Angabe nach Endung' },
+          },
+          required: ['name', 'content'],
+          additionalProperties: false,
+        },
+        annotations: nurHinein,
+        async run(args) {
+          const fileName = name(args.name);
+          if (typeof args.content !== 'string') throw new ToolError('content fehlt.');
+          const encoding = args.encoding ?? 'text';
+          if (encoding !== 'text' && encoding !== 'base64') {
+            throw new ToolError('encoding muss "text" oder "base64" sein.');
+          }
+
+          const bytes = encoding === 'base64'
+            ? base64Bytes(args.content)
+            : new TextEncoder().encode(args.content);
+          if (bytes.byteLength > inlineMax) {
+            throw new ToolError(
+              `Die Datei hat ${groesse(bytes.byteLength)}, direkt gehen höchstens ${groesse(inlineMax)}. ` +
+              'Für größere Dateien create_upload_link verwenden.');
+          }
+
+          const zuViel = await anonKontingent(env, ip, Date.now());
+          if (zuViel) throw new ToolError(zuViel);
+
+          const contentType = typVon(fileName, args.content_type);
+          const { key } = await direktAnlegen(env, {
+            fileName, contentType, ip, size: bytes.byteLength, completed: true,
+          });
+          await env.BUCKET.put(key, bytes, { httpMetadata: { contentType } });
+          return `Angekommen: ${fileName} (${groesse(bytes.byteLength)}).`;
+        },
+      },
+
+      {
+        name: 'create_upload_link',
+        title: 'Upload-Link für größere Datei',
+        description:
+          `Erzeugt einen Einmal-Link für eine Datei bis ${groesse(LIMITS.anonMaxFileBytes)}. ` +
+          'Die Datei geht per HTTP PUT dorthin, z. B. curl -T datei.pdf "<url>". ' +
+          'Gilt eine Stunde und für genau eine Datei.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            name: { type: 'string', description: 'Dateiname mit Endung, z. B. video.mp4' },
+            content_type: { type: 'string', description: 'MIME-Typ; ohne Angabe nach Endung' },
+          },
+          required: ['name'],
+          additionalProperties: false,
+        },
+        annotations: nurHinein,
+        async run(args) {
+          const fileName = name(args.name);
+          const zuViel = await anonKontingent(env, ip, Date.now());
+          if (zuViel) throw new ToolError(zuViel);
+
+          // Größe noch unbekannt: -1, bis die Datei kommt.
+          const { token } = await direktAnlegen(env, {
+            fileName, contentType: typVon(fileName, args.content_type), ip, size: -1, completed: false,
+          });
+          const url = `${herkunft}/api/drop?upload=${encodeURIComponent(token)}`;
+          return JSON.stringify({
+            url,
+            method: 'PUT',
+            max_bytes: LIMITS.anonMaxFileBytes,
+            expires_at: new Date(Date.now() + LIMITS.dropLinkTtlMs).toISOString(),
+            example: `curl -sS -T ${JSON.stringify(fileName)} "${url}"`,
+          }, null, 2);
+        },
+      },
+    ],
+  };
+}
+
+async function handleDrop(request, env, url) {
+  const row = await loadUpload(env, url.searchParams.get('upload'));
+  if (!row || row.multipart_id) return fail(404, 'Unbekannter Link.');
+  if (row.completed_at) return fail(409, 'Über diesen Link kam schon eine Datei.');
+  if (row.created_at < Date.now() - LIMITS.dropLinkTtlMs) return fail(410, 'Der Link ist abgelaufen.');
+
+  // Ohne angekündigte Länge nimmt R2 keinen Datenstrom an – und ohne sie ließe
+  // sich das Limit erst prüfen, wenn schon alles im Worker liegt.
+  const laenge = Number(request.headers.get('Content-Length'));
+  if (!request.headers.has('Content-Length') || !Number.isSafeInteger(laenge) || laenge < 0) {
+    return fail(411, 'Content-Length fehlt.');
+  }
+  if (laenge > LIMITS.anonMaxFileBytes) {
+    return fail(413, `Die Datei ist größer als ${groesse(LIMITS.anonMaxFileBytes)}.`);
+  }
+
+  // Den Link für sich beanspruchen, bevor Daten fließen. Zwei gleichzeitige
+  // PUTs auf denselben Link schrieben sonst beide in dasselbe Objekt.
+  const anspruch = await env.DB
+    .prepare('UPDATE uploads SET size = ? WHERE token_hash = ? AND size = -1 AND completed_at IS NULL')
+    .bind(laenge, row.token_hash)
+    .run();
+  if (!anspruch.meta?.changes) return fail(409, 'Über diesen Link läuft schon eine Datei.');
+
+  try {
+    await env.BUCKET.put(row.r2_key, request.body ?? new Uint8Array(0), {
+      httpMetadata: { contentType: row.content_type },
+    });
+  } catch (err) {
+    // Abgebrochen: der Link bleibt für einen neuen Versuch frei.
+    await env.DB.prepare('UPDATE uploads SET size = -1 WHERE token_hash = ?').bind(row.token_hash).run();
+    throw err;
+  }
+
+  await env.DB
+    .prepare('UPDATE uploads SET received = ?, completed_at = ? WHERE token_hash = ?')
+    .bind(laenge, Date.now(), row.token_hash)
+    .run();
+
+  return json({ ok: true, fileName: row.file_name, size: laenge });
 }
 
 // ── Routen: Dateien ansehen und holen (nur mit 2FA) ─────────────────────────
@@ -883,6 +1150,7 @@ const mitCors = (antwort, kopf) => {
 const ROUTES_UPLOAD = new Set([
   '/api/status', '/api/unlock', '/api/logout', '/api/note',
   '/api/upload/init', '/api/upload/part', '/api/upload/complete', '/api/upload/abort',
+  '/api/drop',
 ]);
 
 // /api/purge gibt es nur hier: unter der öffentlichen Adresse soll nichts
@@ -916,6 +1184,7 @@ async function verteilen(path, request, env, ctx, url) {
   if (path === '/api/upload/part'     && request.method === 'PUT') return await handlePart(request, env, url);
   if (path === '/api/upload/complete' && post)                     return await handleComplete(request, env);
   if (path === '/api/upload/abort'    && post)                     return await handleAbort(request, env);
+  if (path === '/api/drop'            && request.method === 'PUT') return await handleDrop(request, env, url);
   if (path === '/api/files'           && request.method === 'GET') return await handleList(request, env);
   if (path === '/api/files'           && del)                      return await handleFileDelete(request, env, url);
   if (path === '/api/files/download'  && request.method === 'GET') return await handleDownload(request, env, url);
@@ -940,6 +1209,18 @@ export default {
     // beiden Adressen gar nicht testen ließe.
     const host = (request.headers.get('Host') || url.hostname).split(':')[0];
     const isDownloadSite = host.split('.')[0] === 'download';
+
+    // MCP für Agenten – nur unter der öffentlichen Adresse, wo es ohnehin
+    // nichts gibt, das sich lesen ließe.
+    if (path === '/mcp') {
+      if (isDownloadSite) return fail(404, 'Unbekannte Route.');
+      try {
+        return await handleMcp(request, mcpServer(request, env));
+      } catch (err) {
+        console.error(path, err?.stack || err);
+        return fail(500, 'Serverfehler.');
+      }
+    }
 
     // Statische Dateien. Weil beide Adressen auf denselben Worker zeigen,
     // muss hier entschieden werden, welche Seite die richtige ist.
