@@ -159,7 +159,7 @@ export function netz(ip) {
 // ein <a href> keinen Header mitschicken kann. Überall sonst bliebe es eine
 // offene Flanke für CSRF: ein Cookie schickt der Browser auch dann mit, wenn
 // eine fremde Seite die Anfrage auslöst.
-async function readSession(request, env, { allowCookie = false } = {}) {
+async function readSession(request, env, { allowCookie = false, scope } = {}) {
   if (!env.SESSION_SECRET) return null;
 
   const header = request.headers.get('Authorization') || '';
@@ -171,7 +171,7 @@ async function readSession(request, env, { allowCookie = false } = {}) {
   }
 
   if (!token) return null;
-  return verifySession(env.SESSION_SECRET, token);
+  return verifySession(env.SESSION_SECRET, token, { scope });
 }
 
 // Für alle Stellen, die nur wissen wollen, ob freigeschaltet ist.
@@ -217,8 +217,9 @@ async function cleanup(env) {
 
 // ── Route: Zustand ──────────────────────────────────────────────────────────
 
-async function handleStatus(request, env) {
-  const session  = await readSession(request, env);
+async function handleStatus(request, env, isDownloadSite) {
+  const scope    = isDownloadSite ? 'download' : undefined;
+  const session  = await readSession(request, env, { scope });
   const elevated = Boolean(session);
 
   const used = await env.DB
@@ -236,7 +237,8 @@ async function handleStatus(request, env) {
   if (session?.ttl) {
     const uebrig = session.exp - Math.floor(Date.now() / 1000);
     if (uebrig < session.ttl * LIMITS.renewBelow) {
-      renewed = await signSession(env.SESSION_SECRET, session.ttl);
+      const neuScope = isDownloadSite ? 'download' : 'upload';
+      renewed = await signSession(env.SESSION_SECRET, session.ttl, { scope: neuScope });
     }
   }
 
@@ -259,7 +261,7 @@ async function handleStatus(request, env) {
     ...(session ? { sessionExpiresAt: session.exp * 1000 } : {}),
   });
 
-  return renewed ? setSessionCookie(response, request, renewed, session.ttl) : response;
+  return (renewed && isDownloadSite) ? setSessionCookie(response, request, renewed, session.ttl) : response;
 }
 
 // ── Route: Text und Links ───────────────────────────────────────────────────
@@ -302,7 +304,7 @@ async function notizAblegen(env, text, ip, elevated) {
 }
 
 async function handleNotesList(request, env) {
-  if (!(await isElevated(request, env))) return fail(401, 'Nicht freigeschaltet.');
+  if (!(await isElevated(request, env, { scope: 'download' }))) return fail(401, 'Nicht freigeschaltet.');
 
   const rows = await env.DB
     .prepare('SELECT id, text, created_at FROM notes ORDER BY created_at DESC LIMIT 100')
@@ -314,14 +316,14 @@ async function handleNotesList(request, env) {
 }
 
 async function handleNoteDelete(request, env, url) {
-  if (!(await isElevated(request, env))) return fail(401, 'Nicht freigeschaltet.');
+  if (!(await isElevated(request, env, { scope: 'download' }))) return fail(401, 'Nicht freigeschaltet.');
   await env.DB.prepare('DELETE FROM notes WHERE id = ?').bind(url.searchParams.get('id') || '').run();
   return json({ ok: true });
 }
 
 // ── Route: Freischalten ─────────────────────────────────────────────────────
 
-async function handleUnlock(request, env) {
+async function handleUnlock(request, env, isDownloadSite) {
   if (!env.TOTP_SECRET || !env.SESSION_SECRET) {
     return fail(503, 'Zwei-Faktor-Anmeldung ist auf dem Server nicht eingerichtet.');
   }
@@ -376,13 +378,15 @@ async function handleUnlock(request, env) {
   // Die Abhol-Seite bittet um eine lange Sitzung, die Upload-Seite nicht: dort
   // sitzt die Freischaltung an einem fremden Gerät, hier am eigenen.
   const ttl = body?.remember ? LIMITS.rememberTtlSeconds : LIMITS.sessionTtlSeconds;
-  const token = await signSession(env.SESSION_SECRET, ttl);
+  const scope = isDownloadSite ? 'download' : 'upload';
+  const token = await signSession(env.SESSION_SECRET, ttl, { scope });
 
-  return setSessionCookie(json({
+  const response = json({
     token,
     expiresIn: ttl,
     maxFileBytes: LIMITS.elevatedMaxFileBytes,
-  }), request, token, ttl);
+  });
+  return isDownloadSite ? setSessionCookie(response, request, token, ttl) : response;
 }
 
 // ── Route: Abmelden ─────────────────────────────────────────────────────────
@@ -543,10 +547,14 @@ async function handleComplete(request, env) {
     return fail(400, 'Zusammensetzen fehlgeschlagen: ' + (err?.message || 'unbekannter Fehler'));
   }
 
-  await env.DB
-    .prepare('UPDATE uploads SET completed_at = ? WHERE token_hash = ?')
+  const done = await env.DB
+    .prepare('UPDATE uploads SET completed_at = ? WHERE token_hash = ? AND completed_at IS NULL')
     .bind(Date.now(), row.token_hash)
     .run();
+  if (!done.meta?.changes) {
+    await env.BUCKET.delete(row.r2_key).catch(() => {});
+    return fail(409, 'Dieser Upload wurde abgebrochen oder ist bereits abgeschlossen.');
+  }
 
   return json({ ok: true, fileName: row.file_name, size: row.size });
 }
@@ -559,10 +567,16 @@ async function handleAbort(request, env) {
 
   const row = await loadUpload(env, body?.upload);
   if (!row) return json({ ok: true });
+  if (!row.multipart_id) return fail(404, 'Unbekannter Upload.');
   if (row.completed_at) return fail(409, 'Dieser Upload ist bereits abgeschlossen.');
 
+  const del = await env.DB
+    .prepare('DELETE FROM uploads WHERE token_hash = ? AND completed_at IS NULL')
+    .bind(row.token_hash)
+    .run();
+  if (!del.meta?.changes) return fail(409, 'Dieser Upload ist bereits abgeschlossen.');
+
   try { await env.BUCKET.resumeMultipartUpload(row.r2_key, row.multipart_id).abort(); } catch { /* egal */ }
-  await env.DB.prepare('DELETE FROM uploads WHERE token_hash = ?').bind(row.token_hash).run();
   return json({ ok: true });
 }
 
@@ -604,9 +618,9 @@ function groesse(n) {
 }
 
 // Legt den Datensatz für einen Upload ohne Teilstücke an.
-async function direktAnlegen(env, { fileName, contentType, ip, size, completed }) {
+async function direktAnlegen(env, { key: givenKey, fileName, contentType, ip, size, completed }) {
   const token = randomToken();
-  const key = objectKey(fileName);
+  const key = givenKey || objectKey(fileName);
   const now = Date.now();
   await env.DB.prepare(`
     INSERT INTO uploads
@@ -721,10 +735,16 @@ function mcpServer(request, env) {
           if (zuViel) throw new ToolError(zuViel);
 
           const contentType = typVon(fileName, args.content_type);
-          const { key } = await direktAnlegen(env, {
-            fileName, contentType, ip, size: bytes.byteLength, completed: true,
-          });
+          const key = objectKey(fileName);
           await env.BUCKET.put(key, bytes, { httpMetadata: { contentType } });
+          try {
+            await direktAnlegen(env, {
+              key, fileName, contentType, ip, size: bytes.byteLength, completed: true,
+            });
+          } catch (err) {
+            await env.BUCKET.delete(key).catch(() => {});
+            throw err;
+          }
           return `Angekommen: ${fileName} (${groesse(bytes.byteLength)}).`;
         },
       },
@@ -803,10 +823,14 @@ async function handleDrop(request, env, url) {
     throw err;
   }
 
-  await env.DB
-    .prepare('UPDATE uploads SET received = ?, completed_at = ? WHERE token_hash = ?')
+  const done = await env.DB
+    .prepare('UPDATE uploads SET received = ?, completed_at = ? WHERE token_hash = ? AND completed_at IS NULL')
     .bind(laenge, Date.now(), row.token_hash)
     .run();
+  if (!done.meta?.changes) {
+    await env.BUCKET.delete(row.r2_key).catch(() => {});
+    return fail(409, 'Über diesen Link kam schon eine Datei.');
+  }
 
   return json({ ok: true, fileName: row.file_name, size: laenge });
 }
@@ -814,7 +838,7 @@ async function handleDrop(request, env, url) {
 // ── Routen: Dateien ansehen und holen (nur mit 2FA) ─────────────────────────
 
 async function handleList(request, env) {
-  if (!(await isElevated(request, env))) return fail(401, 'Nicht freigeschaltet.');
+  if (!(await isElevated(request, env, { scope: 'download' }))) return fail(401, 'Nicht freigeschaltet.');
 
   const rows = await env.DB.prepare(`
     SELECT r2_key, file_name, size, completed_at
@@ -832,7 +856,7 @@ async function handleList(request, env) {
 }
 
 async function handleDownload(request, env, url) {
-  if (!(await isElevated(request, env, { allowCookie: true }))) return fail(401, 'Nicht freigeschaltet.');
+  if (!(await isElevated(request, env, { allowCookie: true, scope: 'download' }))) return fail(401, 'Nicht freigeschaltet.');
 
   const key = url.searchParams.get('key') || '';
   // Nur Schlüssel aus der eigenen Datenbank – kein Herumraten im Bucket.
@@ -861,7 +885,7 @@ async function handleDownload(request, env, url) {
 }
 
 async function handleFileDelete(request, env, url) {
-  if (!(await isElevated(request, env))) return fail(401, 'Nicht freigeschaltet.');
+  if (!(await isElevated(request, env, { scope: 'download' }))) return fail(401, 'Nicht freigeschaltet.');
 
   const key = url.searchParams.get('key') || '';
   const row = await env.DB
@@ -891,7 +915,7 @@ async function handleFileDelete(request, env, url) {
 const MAX_LOESCHEN = 500;
 
 async function handlePurge(request, env) {
-  if (!(await isElevated(request, env))) return fail(401, 'Nicht freigeschaltet.');
+  if (!(await isElevated(request, env, { scope: 'download' }))) return fail(401, 'Nicht freigeschaltet.');
 
   let body;
   try { body = await request.json(); } catch { return fail(400, 'Ungültige Anfrage.'); }
@@ -940,7 +964,7 @@ async function handlePurge(request, env) {
 const pushEingerichtet = env => Boolean(env.VAPID_PUBLIC && env.VAPID_PRIVATE);
 
 async function handlePushSubscribe(request, env) {
-  if (!(await isElevated(request, env))) return fail(401, 'Nicht freigeschaltet.');
+  if (!(await isElevated(request, env, { scope: 'download' }))) return fail(401, 'Nicht freigeschaltet.');
   if (!pushEingerichtet(env)) return fail(503, 'Benachrichtigungen sind auf dem Server nicht eingerichtet.');
 
   let body;
@@ -974,7 +998,7 @@ async function handlePushSubscribe(request, env) {
 }
 
 async function handlePushUnsubscribe(request, env) {
-  if (!(await isElevated(request, env))) return fail(401, 'Nicht freigeschaltet.');
+  if (!(await isElevated(request, env, { scope: 'download' }))) return fail(401, 'Nicht freigeschaltet.');
 
   let body;
   try { body = await request.json(); } catch { return fail(400, 'Ungültige Anfrage.'); }
@@ -1029,9 +1053,10 @@ async function benachrichtigen(env) {
   }
 
   const [dateien, texte] = await env.DB.batch([
-    env.DB.prepare('SELECT file_name FROM uploads WHERE completed_at > ? ORDER BY completed_at DESC LIMIT 50')
-      .bind(seit),
-    env.DB.prepare('SELECT COUNT(*) AS n FROM notes WHERE created_at > ?').bind(seit),
+    env.DB.prepare('SELECT file_name FROM uploads WHERE completed_at > ? AND completed_at <= ? ORDER BY completed_at DESC LIMIT 50')
+      .bind(seit, jetzt),
+    env.DB.prepare('SELECT COUNT(*) AS n FROM notes WHERE created_at > ? AND created_at <= ?')
+      .bind(seit, jetzt),
   ]);
 
   const namen   = (dateien.results ?? []).map(r => r.file_name);
@@ -1174,11 +1199,11 @@ const abholZubehoer = path =>
   path === '/download.webmanifest' || path === '/sw.js' || path === '/qr.svg'
   || path.startsWith('/icons/');
 
-async function verteilen(path, request, env, ctx, url) {
+async function verteilen(path, request, env, ctx, url, isDownloadSite) {
   const post = request.method === 'POST';
   const del  = request.method === 'DELETE';
-  if (path === '/api/status'          && request.method === 'GET') return await handleStatus(request, env);
-  if (path === '/api/unlock'          && post)                     return await handleUnlock(request, env);
+  if (path === '/api/status'          && request.method === 'GET') return await handleStatus(request, env, isDownloadSite);
+  if (path === '/api/unlock'          && post)                     return await handleUnlock(request, env, isDownloadSite);
   if (path === '/api/logout'          && post)                     return handleLogout(request);
   if (path === '/api/upload/init'     && post)                     return await handleInit(request, env, ctx);
   if (path === '/api/upload/part'     && request.method === 'PUT') return await handlePart(request, env, url);
@@ -1207,7 +1232,7 @@ export default {
     // die Anfrage danach überhaupt erst hierher. Im lokalen wrangler dev steht
     // in request.url dagegen immer „localhost“, womit sich die Trennung der
     // beiden Adressen gar nicht testen ließe.
-    const host = (request.headers.get('Host') || url.hostname).split(':')[0];
+    const host = (request.headers.get('Host') || url.hostname).split(':')[0].toLowerCase();
     const isDownloadSite = host.split('.')[0] === 'download';
 
     // MCP für Agenten – nur unter der öffentlichen Adresse, wo es ohnehin
@@ -1239,7 +1264,8 @@ export default {
 
       // Umgekehrt darf die Abhol-Seite unter der öffentlichen Adresse gar
       // nicht auftauchen, ihr Zubehör ebenso wenig.
-      if (path === '/download' || path.startsWith('/download.') || abholZubehoer(path)) {
+      const lowerPath = path.toLowerCase();
+      if (lowerPath === '/download' || lowerPath.startsWith('/download/') || lowerPath.startsWith('/download.') || abholZubehoer(lowerPath)) {
         return new Response('Nicht gefunden', { status: 404 });
       }
       return env.ASSETS.fetch(request);
@@ -1256,7 +1282,7 @@ export default {
     }
 
     try {
-      return mitCors(await verteilen(path, request, env, ctx, url), cors);
+      return mitCors(await verteilen(path, request, env, ctx, url, isDownloadSite), cors);
     } catch (err) {
       console.error(path, err?.stack || err);
       // Auch der Fehler braucht die Kopfzeilen, sonst sieht die fremde Seite

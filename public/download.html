@@ -176,7 +176,7 @@
     session = null;
     try { localStorage.removeItem(SPEICHER); } catch { /* egal */ }
     // Das Cookie für die Download-Links ist HttpOnly, das muss der Server tun.
-    fetch('/api/logout', { method: 'POST' }).catch(() => {});
+    return fetch('/api/logout', { method: 'POST' }).catch(() => {});
   }
 
   const toast      = document.getElementById('toast');
@@ -303,8 +303,8 @@
 
   function zeigeAbmelden() {
     if (document.getElementById('abmelden-box')) return;
-    fussKnopf('abmelden', 'abmelden', () => {
-      vergessen();
+    fussKnopf('abmelden', 'abmelden', async () => {
+      await vergessen();
       location.reload();
     });
   }
@@ -604,6 +604,7 @@
             const r = await fetch('/api/files?key=' + encodeURIComponent(f.key), {
               method: 'DELETE', headers: authHeaders(),
             });
+            if (r.status === 401) return abgelaufen();
             if (!r.ok) throw new Error();
             loadFiles();
           } catch { showToast('Löschen fehlgeschlagen', 'error'); }
@@ -686,9 +687,11 @@
         del.textContent = 'löschen';
         del.onclick = async () => {
           try {
-            await fetch('/api/notes?id=' + encodeURIComponent(n.id), {
+            const r = await fetch('/api/notes?id=' + encodeURIComponent(n.id), {
               method: 'DELETE', headers: authHeaders(),
             });
+            if (r.status === 401) return abgelaufen();
+            if (!r.ok) throw new Error();
             loadNotes();
           } catch { showToast('Löschen fehlgeschlagen', 'error'); }
         };

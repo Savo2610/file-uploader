@@ -98,8 +98,10 @@ self.addEventListener('fetch', event => {
     event.respondWith((async () => {
       try {
         const res = await fetch(request);
-        const cache = await caches.open(CACHE);
-        cache.put('/', res.clone());
+        if (res.ok) {
+          const cache = await caches.open(CACHE);
+          cache.put('/', res.clone());
+        }
         return res;
       } catch {
         return (await caches.match('/')) || Response.error();

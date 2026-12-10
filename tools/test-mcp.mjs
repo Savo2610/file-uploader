@@ -118,6 +118,12 @@ const zuGross = await fetch(UP + '/mcp', {
 });
 check('übergroße Anfrage → 413, bevor sie gelesen wird', zuGross.status === 413, 'HTTP ' + zuGross.status);
 
+const zuViele = await fetch(UP + '/mcp', {
+  method: 'POST', headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(Array.from({ length: 21 }, (_, i) => ({ jsonrpc: '2.0', id: i, method: 'ping' }))),
+});
+check('Stapel mit über 20 Aufrufen abgelehnt', zuViele.status === 400, 'HTTP ' + zuViele.status);
+
 // ── Einwerfen ───────────────────────────────────────────────────────────────
 
 console.log('\nEinwerfen');
@@ -195,9 +201,10 @@ const p5 = await fetch(`${UP}/api/upload/part?upload=${encodeURIComponent(token3
   method: 'PUT', body: Buffer.from('x'),
 });
 check('Link-Token taugt nicht für /api/upload/part', p5.status === 404, 'HTTP ' + p5.status);
-await fetch(UP + '/api/upload/abort', {
+const p5b = await fetch(UP + '/api/upload/abort', {
   method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ upload: token3 }),
 });
+check('Link-Token taugt nicht für /api/upload/abort', p5b.status === 404, 'HTTP ' + p5b.status);
 
 const p6 = await fetch(DL + '/api/drop?upload=' + encodeURIComponent(token3), { method: 'PUT', body: Buffer.from('x') });
 check('/api/drop gibt es unter der Abhol-Adresse nicht', p6.status === 404, 'HTTP ' + p6.status);

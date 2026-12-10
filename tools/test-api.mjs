@@ -181,6 +181,8 @@ const token = okBody.token;
 
 check('ohne „angemeldet bleiben“ gilt die Sitzung 6 Stunden',
   okBody.expiresIn === 6 * 60 * 60, String(okBody.expiresIn));
+check('Upload-Freischaltung setzt kein Abhol-Cookie',
+  !ok.headers.get('set-cookie'), String(ok.headers.get('set-cookie')));
 
 const replay = await post('/api/unlock', { code });
 check('derselbe Code ein zweites Mal abgelehnt', replay.status === 401,
@@ -196,6 +198,12 @@ check('das Cookie für die Download-Links hält genauso lange',
   lang.headers.get('set-cookie'));
 
 const langToken = langBody.token;
+
+const uploadAufDownload = await fetch(DL + '/api/files', {
+  headers: { Authorization: 'Bearer ' + token },
+});
+check('ein Upload-Token öffnet die Abhol-Seite nicht',
+  uploadAufDownload.status === 401, 'HTTP ' + uploadAufDownload.status);
 
 // Die Sperre über alle Netze zusammen. Dafür braucht es Fehlversuche aus
 // vielen Netzen, die sich nur lokal direkt in die Datenbank schreiben lassen.
@@ -298,13 +306,13 @@ const listAnon = await fetch(DL + '/api/files');
 check('Liste ohne Freischaltung gesperrt', listAnon.status === 401, 'HTTP ' + listAnon.status);
 
 const list = await (await fetch(DL + '/api/files', {
-  headers: { Authorization: 'Bearer ' + token },
+  headers: { Authorization: 'Bearer ' + langToken },
 })).json();
 check('Liste enthält die Uploads', list.files?.length >= 3, JSON.stringify(list).slice(0, 120));
 
 const first = list.files.find(f => f.name === TEST_PREFIX + 'klein.txt');
 const dl = await fetch(DL + '/api/files/download?key=' + encodeURIComponent(first.key), {
-  headers: { Authorization: 'Bearer ' + token },
+  headers: { Authorization: 'Bearer ' + langToken },
 });
 const dlBody = Buffer.from(await dl.arrayBuffer());
 check('Download liefert exakt die Bytes zurück', dlBody.equals(small),
@@ -318,7 +326,7 @@ const dlAnon = await fetch(DL + '/api/files/download?key=' + encodeURIComponent(
 check('Download ohne Freischaltung gesperrt', dlAnon.status === 401, 'HTTP ' + dlAnon.status);
 
 const dlGuess = await fetch(DL + '/api/files/download?key=' + encodeURIComponent('../../etc/passwd'), {
-  headers: { Authorization: 'Bearer ' + token },
+  headers: { Authorization: 'Bearer ' + langToken },
 });
 check('geratener Schlüssel läuft ins Leere', dlGuess.status === 404, 'HTTP ' + dlGuess.status);
 
@@ -329,7 +337,7 @@ check('Pfad- und HTML-Tricks im Namen überstehen den Upload', nasty.failedAt ==
   JSON.stringify(nasty.body));
 
 const listAfter = await (await fetch(DL + '/api/files', {
-  headers: { Authorization: 'Bearer ' + token },
+  headers: { Authorization: 'Bearer ' + langToken },
 })).json();
 const stored = listAfter.files.find(f => f.name.includes('img src'));
 check('gespeicherter Schlüssel enthält kein ..',
@@ -338,7 +346,7 @@ check('gespeicherter Schlüssel enthält kein ..',
 // U+202E dreht die Leserichtung: angezeigt würde „urlaubdnammoc.png“.
 const verdreht = await upload(Buffer.from('x'), 'urlaub‮gnp​.command');
 const listVerdreht = await (await fetch(DL + '/api/files', {
-  headers: { Authorization: 'Bearer ' + token },
+  headers: { Authorization: 'Bearer ' + langToken },
 })).json();
 const ankunft = listVerdreht.files.find(f => f.name.includes('urlaub'));
 check('unsichtbare Unicode-Steuerzeichen fliegen aus dem Namen',
@@ -360,7 +368,7 @@ const notesAnon = await fetch(DL + '/api/notes');
 check('Textliste ohne Freischaltung gesperrt', notesAnon.status === 401, 'HTTP ' + notesAnon.status);
 
 const notes = await (await fetch(DL + '/api/notes', {
-  headers: { Authorization: 'Bearer ' + token },
+  headers: { Authorization: 'Bearer ' + langToken },
 })).json();
 check('Text kommt unverändert zurück',
   notes.notes?.[0]?.text.includes('https://example.com/foo?a=1'),
@@ -372,26 +380,26 @@ const delAnon = await fetch(DL + '/api/notes?id=' + encodeURIComponent(notes.not
 check('Text löschen ohne Freischaltung gesperrt', delAnon.status === 401, 'HTTP ' + delAnon.status);
 
 const delNote = await fetch(DL + '/api/notes?id=' + encodeURIComponent(notes.notes[0].id), {
-  method: 'DELETE', headers: { Authorization: 'Bearer ' + token },
+  method: 'DELETE', headers: { Authorization: 'Bearer ' + langToken },
 });
 const notesAfter = await (await fetch(DL + '/api/notes', {
-  headers: { Authorization: 'Bearer ' + token },
+  headers: { Authorization: 'Bearer ' + langToken },
 })).json();
 check('Text ist danach weg',
   delNote.status === 200 && !notesAfter.notes.some(n => n.id === notes.notes[0].id));
 
 const victim = (await (await fetch(DL + '/api/files', {
-  headers: { Authorization: 'Bearer ' + token },
+  headers: { Authorization: 'Bearer ' + langToken },
 })).json()).files.find(f => f.name === TEST_PREFIX + 'mittel.bin');
 
 const delFileAnon = await fetch(DL + '/api/files?key=' + encodeURIComponent(victim.key), { method: 'DELETE' });
 check('Datei löschen ohne Freischaltung gesperrt', delFileAnon.status === 401, 'HTTP ' + delFileAnon.status);
 
 const delFile = await fetch(DL + '/api/files?key=' + encodeURIComponent(victim.key), {
-  method: 'DELETE', headers: { Authorization: 'Bearer ' + token },
+  method: 'DELETE', headers: { Authorization: 'Bearer ' + langToken },
 });
 const gone = await fetch(DL + '/api/files/download?key=' + encodeURIComponent(victim.key), {
-  headers: { Authorization: 'Bearer ' + token },
+  headers: { Authorization: 'Bearer ' + langToken },
 });
 check('Datei ist danach auch aus R2 weg', delFile.status === 200 && gone.status === 404,
   `löschen ${delFile.status}, danach ${gone.status}`);
@@ -401,16 +409,16 @@ console.log('\nAlles auf einmal löschen');
 // Nur Dateien aus diesem Lauf. Läuft der Test gegen die echte Seite, darf er
 // unter keinen Umständen etwas anderes anfassen.
 const meins = (await (await fetch(DL + '/api/files', {
-  headers: { Authorization: 'Bearer ' + token },
+  headers: { Authorization: 'Bearer ' + langToken },
 })).json()).files.filter(f => f.name.startsWith(TEST_PREFIX));
 
 const purgeAnon = await post('/api/purge', { keys: [meins[0].key] }, null, DL);
 check('Sammellöschen ohne Freischaltung gesperrt', purgeAnon.status === 401, 'HTTP ' + purgeAnon.status);
 
-const purgeOhne = await post('/api/purge', {}, token, DL);
+const purgeOhne = await post('/api/purge', {}, langToken, DL);
 check('Sammellöschen ohne Angabe abgelehnt', purgeOhne.status === 400, 'HTTP ' + purgeOhne.status);
 
-const purgeErfunden = await post('/api/purge', { keys: ['gibt/es/nicht'] }, token, DL);
+const purgeErfunden = await post('/api/purge', { keys: ['gibt/es/nicht'] }, langToken, DL);
 const erfundenBody = await purgeErfunden.json();
 check('erfundener Schlüssel löscht nichts',
   purgeErfunden.status === 200 && erfundenBody.files === 0, JSON.stringify(erfundenBody));
@@ -418,26 +426,26 @@ check('erfundener Schlüssel löscht nichts',
 // Ein Text und zwei Dateien: alles, was der Knopf auf der Seite auch schickt.
 await post('/api/note', { text: TEST_PREFIX + 'wird gleich gelöscht' });
 const zuLoeschenTexte = (await (await fetch(DL + '/api/notes', {
-  headers: { Authorization: 'Bearer ' + token },
+  headers: { Authorization: 'Bearer ' + langToken },
 })).json()).notes.filter(n => n.text.startsWith(TEST_PREFIX));
 
 const opfer = meins.slice(0, 2).map(f => f.key);
 const purge = await post('/api/purge', {
   keys: opfer, noteIds: zuLoeschenTexte.map(n => n.id),
-}, token, DL);
+}, langToken, DL);
 const purgeBody = await purge.json();
 check('Sammellöschen nimmt Dateien und Texte',
   purge.status === 200 && purgeBody.files === opfer.length && purgeBody.notes === zuLoeschenTexte.length,
   JSON.stringify(purgeBody));
 
 const nachher = await (await fetch(DL + '/api/files', {
-  headers: { Authorization: 'Bearer ' + token },
+  headers: { Authorization: 'Bearer ' + langToken },
 })).json();
 check('die gelöschten Dateien stehen nicht mehr in der Liste',
   !nachher.files.some(f => opfer.includes(f.key)));
 
 const wegAusR2 = await fetch(DL + '/api/files/download?key=' + encodeURIComponent(opfer[0]), {
-  headers: { Authorization: 'Bearer ' + token },
+  headers: { Authorization: 'Bearer ' + langToken },
 });
 check('sie sind auch aus R2 weg', wegAusR2.status === 404, 'HTTP ' + wegAusR2.status);
 
@@ -488,6 +496,9 @@ check('Abhol-Adresse liefert die Abhol-Seite',
 const versteckt = await fetch(UP + '/download.html');
 check('Abhol-Seite nicht über die Upload-Adresse erreichbar', versteckt.status === 404,
   'HTTP ' + versteckt.status);
+const verstecktSlash = await fetch(UP + '/Download/');
+check('Abhol-Pfad mit Großschreibung/Slash ebenfalls 404', verstecktSlash.status === 404,
+  'HTTP ' + verstecktSlash.status);
 
 console.log('\nApp auf dem Startbildschirm');
 
@@ -530,15 +541,15 @@ const pushAnon = await post('/api/push/subscribe',
 check('Anmelden ohne Freischaltung gesperrt', pushAnon.status === 401, 'HTTP ' + pushAnon.status);
 
 const pushHttp = await post('/api/push/subscribe',
-  { endpoint: 'http://example.com/x', p256dh: 'a', auth: 'b' }, token, DL);
+  { endpoint: 'http://example.com/x', p256dh: 'a', auth: 'b' }, langToken, DL);
 check('Adresse ohne https abgelehnt', pushHttp.status === 400, 'HTTP ' + pushHttp.status);
 
 const pushKrumm = await post('/api/push/subscribe',
-  { endpoint: 'keine-adresse', p256dh: 'a', auth: 'b' }, token, DL);
+  { endpoint: 'keine-adresse', p256dh: 'a', auth: 'b' }, langToken, DL);
 check('unbrauchbare Adresse abgelehnt', pushKrumm.status === 400, 'HTTP ' + pushKrumm.status);
 
 const pushOhneSchluessel = await post('/api/push/subscribe',
-  { endpoint: 'https://example.com/x' }, token, DL);
+  { endpoint: 'https://example.com/x' }, langToken, DL);
 check('Anmeldung ohne Geräteschlüssel abgelehnt', pushOhneSchluessel.status === 400,
   'HTTP ' + pushOhneSchluessel.status);
 
@@ -552,10 +563,10 @@ const abo = {
   auth:   Buffer.from(geraetAuth).toString('base64url'),
 };
 
-const pushAn = await post('/api/push/subscribe', abo, token, DL);
+const pushAn = await post('/api/push/subscribe', abo, langToken, DL);
 check('Anmelden mit Freischaltung angenommen', pushAn.status === 200, 'HTTP ' + pushAn.status);
 
-const pushNochmal = await post('/api/push/subscribe', abo, token, DL);
+const pushNochmal = await post('/api/push/subscribe', abo, langToken, DL);
 check('zweimal dasselbe Gerät bleibt ein Eintrag', pushNochmal.status === 200,
   'HTTP ' + pushNochmal.status);
 
@@ -564,7 +575,7 @@ check('Status nennt den öffentlichen Schlüssel',
   typeof statusPush.pushPublicKey === 'string' && statusPush.pushPublicKey.length > 80,
   String(statusPush.pushPublicKey).slice(0, 20));
 
-const pushAus = await post('/api/push/unsubscribe', { endpoint: abo.endpoint }, token, DL);
+const pushAus = await post('/api/push/unsubscribe', { endpoint: abo.endpoint }, langToken, DL);
 check('Abmelden angenommen', pushAus.status === 200, 'HTTP ' + pushAus.status);
 
 const pushAufUpload = await post('/api/push/subscribe', abo, token, UP);

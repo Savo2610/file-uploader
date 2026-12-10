@@ -6,6 +6,8 @@
   "name": "upload",
   "main": "src/index.js",
   "compatibility_date": "2026-08-04",
+  "workers_dev": false,
+  "preview_urls": false,
 
   // run_worker_first, weil unter den zwei Hostnamen unterschiedliche Seiten
   // ausgeliefert werden: sonst würde Cloudflare public/index.html beantworten,

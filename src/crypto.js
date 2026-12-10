@@ -127,7 +127,7 @@ async function hmacKey(secret) {
   );
 }
 
-export async function signSession(secret, ttlSeconds) {
+export async function signSession(secret, ttlSeconds, { scope } = {}) {
   const payload = b64urlEncode(enc.encode(JSON.stringify({
     exp: Math.floor(Date.now() / 1000) + ttlSeconds,
     // Die ursprüngliche Laufzeit steht mit im Token. Ohne sie ließe sich beim
@@ -135,12 +135,13 @@ export async function signSession(secret, ttlSeconds) {
     // Restlaufzeit „schon fast abgelaufen“ heißt.
     ttl: ttlSeconds,
     jti: randomToken(8),
+    ...(scope ? { scope } : {}),
   })));
   const sig = new Uint8Array(await crypto.subtle.sign('HMAC', await hmacKey(secret), enc.encode(payload)));
   return `${payload}.${b64urlEncode(sig)}`;
 }
 
-export async function verifySession(secret, token) {
+export async function verifySession(secret, token, { scope } = {}) {
   if (typeof token !== 'string' || !token.includes('.')) return null;
   const [payload, sig] = token.split('.', 2);
   if (!payload || !sig) return null;
@@ -156,5 +157,9 @@ export async function verifySession(secret, token) {
 
   if (!data || typeof data.exp !== 'number') return null;
   if (data.exp < Math.floor(Date.now() / 1000)) return null;
+  // Ältere Tokens ohne scope bleiben gültig, damit laufende Sitzungen nicht
+  // herausfliegen; ein Token mit anderem Geltungsbereich (z. B. upload auf
+  // download.veerka.mp) wird abgelehnt.
+  if (scope && data.scope !== undefined && data.scope !== scope) return null;
   return data;
 }

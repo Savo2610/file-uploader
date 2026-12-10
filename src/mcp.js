@@ -28,6 +28,36 @@ const antwort = (data, status = 200) =>
 const ergebnis = (id, result) => ({ jsonrpc: '2.0', id, result });
 const fehler = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
 
+// Maximale Anzahl JSON-RPC-Aufrufe in einer einzelnen Stapel-Anfrage.
+const MAX_BATCH = 20;
+
+async function leseRumpfBegrenzt(request, maxBytes) {
+  if (!maxBytes) return request.text();
+  if (!request.body) return '';
+
+  const reader = request.body.getReader();
+  const teile = [];
+  let gesamt = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    gesamt += value.byteLength;
+    if (gesamt > maxBytes) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    teile.push(value);
+  }
+
+  const puffer = new Uint8Array(gesamt);
+  let pos = 0;
+  for (const t of teile) {
+    puffer.set(t, pos);
+    pos += t.byteLength;
+  }
+  return new TextDecoder().decode(puffer);
+}
+
 // server: { info, instructions, maxBodyBytes,
 //           tools: [{ name, title, description, inputSchema, annotations, run }] }
 export async function handleMcp(request, server) {
@@ -49,11 +79,19 @@ export async function handleMcp(request, server) {
     return antwort(fehler(null, -32600, 'Anfrage zu groß.'), 413);
   }
 
+  const roh = await leseRumpfBegrenzt(request, server.maxBodyBytes);
+  if (roh === null) {
+    return antwort(fehler(null, -32600, 'Anfrage zu groß.'), 413);
+  }
+
   let nachricht;
-  try { nachricht = await request.json(); }
+  try { nachricht = JSON.parse(roh); }
   catch { return antwort(fehler(null, -32700, 'Parse error'), 400); }
 
   const stapel = Array.isArray(nachricht);
+  if (stapel && nachricht.length > MAX_BATCH) {
+    return antwort(fehler(null, -32600, `Stapel zu groß (max. ${MAX_BATCH}).`), 400);
+  }
   const antworten = [];
   for (const m of stapel ? nachricht : [nachricht]) {
     const a = await bearbeiten(m, server);
